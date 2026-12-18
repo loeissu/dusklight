@@ -127,15 +127,15 @@ Rml::Element* create_controller_warning(Rml::Element* parent) {
     elem->SetClass("controller-warning", true);
 
     auto* heading = append(elem, "heading");
-    append_text(append(heading, "toast-title"), "No Device Assigned");
+    append_text(append(heading, "toast-title"), "未分配设备");
     auto* icon = append(heading, "icon");
     icon->SetClass("warning", true);
 
     auto* message = append(elem, "message");
     auto* content = append(message, "toast-message-text");
-    append_text(content, "Configure ");
-    append_text(append(content, "b"), "Port 1");
-    append_text(content, " in Settings.");
+    append_text(content, "配置 ");
+    append_text(append(content, "b"), "端口 1");
+    append_text(content, "（在设置中）。");
 
     return elem;
 }
@@ -152,13 +152,13 @@ Rml::String back_button_name() {
     if (auto* gamepad = gamepad_for_port(PAD_CHAN0)) {
         switch (SDL_GetGamepadType(gamepad)) {
         case SDL_GAMEPAD_TYPE_PS3:
-            return "Select";
+            return "选择";
         case SDL_GAMEPAD_TYPE_PS4:
             return "Share";
         case SDL_GAMEPAD_TYPE_PS5:
             return "Create";
         case SDL_GAMEPAD_TYPE_XBOX360:
-            return "Back";
+            return "返回";
         case SDL_GAMEPAD_TYPE_XBOXONE:
             return "View";
         case SDL_GAMEPAD_TYPE_GAMECUBE:
@@ -167,7 +167,7 @@ Rml::String back_button_name() {
             break;
         }
     }
-    return "Back";
+    return "返回";
 }
 
 Rml::Element* create_menu_notification(Rml::Element* parent) {
@@ -188,7 +188,7 @@ Rml::Element* create_menu_notification(Rml::Element* parent) {
     auto* row = append(message, "row");
     auto* prefix = append(row, "notification-prefix");
 #if defined(TARGET_ANDROID) || (defined(__APPLE__) && TARGET_OS_IOS && !TARGET_OS_MACCATALYST)
-    append_text(prefix, "3-finger tap or");
+    append_text(prefix, "三指轻点或");
 #else
     append_text(prefix, "Press ");
     append_text(append(prefix, "b"), "F1");
@@ -197,7 +197,7 @@ Rml::Element* create_menu_notification(Rml::Element* parent) {
     auto* icon = append(row, "icon");
     icon->SetClass("controller", true);
     append_text(append(append(row, "notification-button"), "b"), padButton);
-    append_text(append(row, "notification-action"), "to open menu");
+    append_text(append(row, "notification-action"), "打开菜单");
 
     return elem;
 }
@@ -317,10 +317,10 @@ void Overlay::update() {
     if (dusk::speedrun::isActive() && getSettings().game.liveSplitEnabled) {
         dusk::speedrun::updateLiveSplit();
         if (dusk::speedrun::consumeConnectedEvent()) {
-            push_toast({.title = "LiveSplit connected", .duration = std::chrono::seconds(3)});
+            push_toast({.title = "LiveSplit 已连接", .duration = std::chrono::seconds(3)});
         }
         if (dusk::speedrun::consumeDisconnectedEvent()) {
-            push_toast({.title = "LiveSplit disconnected", .duration = std::chrono::seconds(3)});
+            push_toast({.title = "LiveSplit 已断开", .duration = std::chrono::seconds(3)});
         }
     }
 #endif
@@ -385,7 +385,7 @@ void Overlay::update() {
             }
 
             mModsDisplay->SetAttribute("open", "");
-            set_text_content(mModsDisplay, fmt::format("Enabled Mods:\n{}", enabled_mods_list));
+            set_text_content(mModsDisplay, fmt::format("已启用模组：\n{}", enabled_mods_list));
         } else {
             mModsDisplay->RemoveAttribute("open");
         }
@@ -503,9 +503,9 @@ void Overlay::update_pipeline_progress() {
 
     if (queuedPipelines != mLastQueuedPipelines) {
         mLastQueuedPipelines = queuedPipelines;
-        const auto noun = queuedPipelines == 1 ? "shader" : "shaders";
+        const auto noun = queuedPipelines == 1 ? "着色器" : "着色器";
         set_text_content(
-            mPipelineProgressLabel, fmt::format("Compiling {} {}", queuedPipelines, noun));
+            mPipelineProgressLabel, fmt::format("正在编译 {} 个{}", queuedPipelines, noun));
     }
     mPipelineProgressBar->SetAttribute("value", progress);
 
