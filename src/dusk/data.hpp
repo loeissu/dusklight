@@ -37,4 +37,9 @@ std::filesystem::path user_home_path();
 std::filesystem::path normalized_display_path(const std::filesystem::path& path);
 std::string abbreviated_path_string(const std::filesystem::path& path);
 
+// 汉化版：整合包（ISO + texture_replacements/GZ2）目录自动识别
+std::filesystem::path find_bundle_root();
+std::filesystem::path find_bundle_disc_image(const std::filesystem::path& bundle);
+std::filesystem::path find_bundle_texture_root(const std::filesystem::path& bundle);
+
 }  // namespace dusk::data

@@ -82,8 +82,8 @@ window[open] {
         max-width: none;
         max-height: none;
         border-radius: 0;
-        border-left: none;
-        border-right: none;
+        border-left-width: 0;
+        border-right-width: 0;
     }
 
     window.small,
@@ -108,8 +108,9 @@ window[open] {
     }
 
     window content pane:not(:last-of-type) {
-        border-right: none;
-        border-bottom: 1dp var(--color-border);
+        border-right-width: 0;
+        border-bottom-width: 1dp;
+        border-bottom-color: var(--color-border);
     }
 }
 

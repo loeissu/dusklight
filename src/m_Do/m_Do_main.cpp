@@ -42,6 +42,7 @@
 #include "dusk/commands.hpp"
 #include "dusk/config.hpp"
 #include "dusk/data.hpp"
+#include "dusk/language.hpp"
 #include "dusk/discord_presence.hpp"
 #include "dusk/dusk.h"
 #include "dusk/game_clock.h"
@@ -94,6 +95,7 @@
 #include <SDL3/SDL_init.h>
 #include <tracy/Tracy.hpp>
 
+#include <algorithm>
 #include <filesystem>
 #include <system_error>
 #include <thread>
@@ -545,6 +547,20 @@ static void mods_init(const std::filesystem::path& mods_dir) {
 // =========================================================================
 // PC ENTRY POINT
 // =========================================================================
+static void select_disc_language_if_needed(const dusk::iso::DiscInfo& discInfo) {
+    const auto languages = dusk::language::available_languages(discInfo);
+    if (languages.empty()) {
+        return;
+    }
+    auto& language = dusk::getSettings().game.language;
+    const auto current = language.getValue();
+    if (std::ranges::find(languages, current) == languages.end()) {
+        language.setValue(languages.front());
+        DuskLog.info("Disc language fallback: {} -> {}", static_cast<int>(current),
+            static_cast<int>(languages.front()));
+    }
+}
+
 int game_main(int argc, char* argv[]) {
     // On iOS, when connected to an external monitor, SDLUIKitSceneDelegate scene:willConnectToSession:
     // can call our main function again. Explicitly guard against this reinitialization.
@@ -645,6 +661,33 @@ int game_main(int argc, char* argv[]) {
 
     dusk::config::load_from_user_preferences();
     ApplyCVarOverrides(parsed_arg_options["cvar"]);
+
+    // 汉化版：整合包目录自动识别（Windows / Linux / Android 通用）
+    if (const auto bundleRoot = dusk::data::find_bundle_root(); !bundleRoot.empty()) {
+        DuskLog.info("Found Dusklight bundle directory: {}",
+            borealis::io::fs_path_to_string(bundleRoot));
+        const auto bundleDisc = dusk::data::find_bundle_disc_image(bundleRoot);
+        if (!bundleDisc.empty()) {
+            const std::string savedDisc = dusk::getSettings().backend.isoPath.getValue();
+            std::error_code savedEc;
+            const bool savedUsable = !savedDisc.empty() &&
+                std::filesystem::exists(borealis::io::fs_path_from_utf8(savedDisc), savedEc);
+            if (!savedUsable) {
+                const auto bundleDiscString = borealis::io::fs_path_to_string(bundleDisc);
+                dusk::getSettings().backend.isoPath.setValue(bundleDiscString);
+                dusk::getSettings().backend.isoVerification.setValue(
+                    dusk::DiscVerificationState::Unknown);
+                dusk::iso::DiscInfo bundleInfo{};
+                if (dusk::iso::inspect(bundleDiscString.c_str(), bundleInfo) ==
+                    dusk::iso::ValidationError::Success)
+                {
+                    select_disc_language_if_needed(bundleInfo);
+                }
+                dusk::config::save();
+                DuskLog.info("Bundle: automatically using disc image {}", bundleDiscString);
+            }
+        }
+    }
     borealis::sentry::Options sentryOptions{
         .release = fmt::format("{}@{}", dusk::AppInfo.appName, BOREALIS_APP_DESCRIBE),
         .databaseDirectory = dusk::CachePath / "sentry",
@@ -810,6 +853,7 @@ int game_main(int argc, char* argv[]) {
                 dusk::getSettings().backend.isoPath.setValue(dvdLocation);
                 dusk::getSettings().backend.isoVerification.setValue(
                     dusk::DiscVerificationState::Unknown);
+                select_disc_language_if_needed(discInfo);
                 dusk::config::save();
                 dusk::IsGameLaunched = true;
                 skipPreLaunchUI = true;

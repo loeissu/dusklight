@@ -5,7 +5,12 @@
 #include <borealis/io.hpp>
 #include <borealis/log.hpp>
 
+#include <SDL3/SDL_filesystem.h>
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <string>
+#include <vector>
 
 namespace dusk::data {
 namespace {
@@ -193,6 +198,136 @@ std::filesystem::path normalized_display_path(const std::filesystem::path& path)
 
 std::string abbreviated_path_string(const std::filesystem::path& path) {
     return manager().abbreviated_path_string(path);
+}
+
+
+namespace {
+
+bool is_disc_image_path(const std::filesystem::path& path) {
+    std::string ext = path.extension().string();
+    for (char& c : ext) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return ext == ".iso" || ext == ".gcm" || ext == ".ciso" || ext == ".gcz" ||
+           ext == ".nfs" || ext == ".rvz" || ext == ".wbfs" || ext == ".wia" || ext == ".tgc";
+}
+
+}  // namespace
+
+std::filesystem::path find_bundle_disc_image(const std::filesystem::path& bundle) {
+    if (bundle.empty()) {
+        return {};
+    }
+    std::error_code ec;
+    std::filesystem::directory_iterator it{
+        bundle, std::filesystem::directory_options::skip_permission_denied, ec};
+    if (ec) {
+        return {};
+    }
+    std::vector<std::filesystem::path> candidates;
+    for (const auto& entry : it) {
+        std::error_code typeEc;
+        if (!entry.is_regular_file(typeEc) || typeEc) {
+            continue;
+        }
+        if (is_disc_image_path(entry.path())) {
+            candidates.push_back(entry.path());
+        }
+    }
+    if (candidates.empty()) {
+        return {};
+    }
+    std::sort(candidates.begin(), candidates.end());
+    for (const auto& candidate : candidates) {
+        std::string name = candidate.filename().string();
+        for (char& c : name) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        if (name == "game.iso" || name.rfind("game.", 0) == 0) {
+            return candidate;
+        }
+    }
+    return candidates.front();
+}
+
+std::filesystem::path find_bundle_texture_root(const std::filesystem::path& bundle) {
+    if (bundle.empty()) {
+        return {};
+    }
+    std::error_code ec;
+    const auto textures = bundle / "texture_replacements";
+    if (std::filesystem::is_directory(textures, ec)) {
+        return textures;
+    }
+    ec.clear();
+    std::filesystem::directory_iterator it{
+        bundle, std::filesystem::directory_options::skip_permission_denied, ec};
+    if (ec) {
+        return {};
+    }
+    for (const auto& entry : it) {
+        std::error_code typeEc;
+        if (!entry.is_directory(typeEc) || typeEc) {
+            continue;
+        }
+        const auto name = entry.path().filename().string();
+        if (name == "GZ2" || name.rfind("GZ2", 0) == 0) {
+            return bundle;
+        }
+    }
+    return {};
+}
+
+std::filesystem::path find_bundle_root() {
+    std::vector<std::filesystem::path> candidates;
+    const auto add = [&candidates](const std::filesystem::path& path) {
+        if (!path.empty()) {
+            candidates.push_back(path);
+        }
+    };
+    if (const char* bundleEnv = std::getenv("DUSK_BUNDLE_DIR");
+        bundleEnv != nullptr && bundleEnv[0] != '\0')
+    {
+        add(borealis::io::fs_path_from_utf8(bundleEnv));
+    }
+#if defined(__ANDROID__)
+    add(std::filesystem::path("/storage/emulated/0/Dusklight"));
+    add(std::filesystem::path("/storage/emulated/0/Dusklight整合包"));
+    add(std::filesystem::path("/storage/emulated/0/Documents/Dusklight"));
+#else
+    const auto add_near = [&add](const std::filesystem::path& base) {
+        if (base.empty()) {
+            return;
+        }
+        add(base / "Dusklight整合包");
+        add(base / "Dusklight");
+        add(base / "bundle");
+    };
+    if (const char* basePath = SDL_GetBasePath(); basePath != nullptr) {
+        const auto base = borealis::io::fs_path_from_utf8(basePath);
+        add_near(base);
+        if (base.has_parent_path()) {
+            add_near(base.parent_path());
+        }
+    }
+    if (const char* appImage = std::getenv("APPIMAGE");
+        appImage != nullptr && appImage[0] != '\0')
+    {
+        add_near(borealis::io::fs_path_from_utf8(appImage).parent_path());
+    }
+#endif
+    for (const auto& candidate : candidates) {
+        std::error_code ec;
+        if (!std::filesystem::is_directory(candidate, ec)) {
+            continue;
+        }
+        if (!find_bundle_disc_image(candidate).empty() ||
+            !find_bundle_texture_root(candidate).empty())
+        {
+            return candidate;
+        }
+    }
+    return {};
 }
 
 }  // namespace dusk::data

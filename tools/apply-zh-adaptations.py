@@ -19,6 +19,10 @@
 4. `src/dusk/ui/input.cpp`：触摸拖动滚动支持（RmlUi 自带触摸滚动未生效时的兜底）
 5. `src/dusk/ui/ui.cpp`：中文字体 fallback（NotoSansCJKsc，词典里也有一条
    insert 条目，此处作为双保险）
+6. 整合包目录自动识别（`src/dusk/data.*` / `texture_replacements.cpp` /
+   `m_Do_main.cpp`）：程序旁或 Android 内部存储的 Dusklight整合包 目录里放 ISO +
+   texture_replacements，自动选择镜像、匹配语言并加载高清纹理；同时修复 --dvd
+   启动时未按光盘区域切换游戏语言导致日版盘崩溃的问题
 """
 
 import pathlib
@@ -116,8 +120,8 @@ RCSS_MOBILE_BLOCK = """/* 汉化窄屏（手机竖屏）适配：双栏窗口改
         max-width: none;
         max-height: none;
         border-radius: 0;
-        border-left: none;
-        border-right: none;
+        border-left-width: 0;
+        border-right-width: 0;
     }
 
     window.small,
@@ -142,8 +146,9 @@ RCSS_MOBILE_BLOCK = """/* 汉化窄屏（手机竖屏）适配：双栏窗口改
     }
 
     window content pane:not(:last-of-type) {
-        border-right: none;
-        border-bottom: 1dp var(--color-border);
+        border-right-width: 0;
+        border-bottom-width: 1dp;
+        border-bottom-color: var(--color-border);
     }
 }
 
@@ -181,10 +186,22 @@ def patch_window_rcss() -> None:
         print("[skip] %s 不存在" % RCSS_PATH)
         return
     text = path.read_text(encoding="utf-8")
+    normalized = text.replace("border-left: none;", "border-left-width: 0;")
+    normalized = normalized.replace("border-right: none;", "border-right-width: 0;")
+    normalized = normalized.replace(
+        "border-bottom: 1dp var(--color-border);",
+        "border-bottom-width: 1dp;\n        border-bottom-color: var(--color-border);",
+    )
     if RCSS_MARKER in text:
-        print("[ok] window.rcss 已包含窄屏适配")
+        if normalized != text:
+            path.write_text(normalized, encoding="utf-8", newline="\n")
+            print("[patched] window.rcss -> 修正 border-*: none 语法")
+        else:
+            print("[ok] window.rcss 已包含窄屏适配")
         return
 
+    if normalized != text:
+        text = normalized
     anchor = "window tab-bar {\n"
     if anchor not in text:
         print("[warn] window.rcss 找不到插入锚点，跳过窄屏适配")
@@ -426,6 +443,282 @@ def patch_ui_font() -> None:
     print("[patched] ui.cpp -> 加载 NotoSansCJKsc-Regular.otf 中文字体")
 
 
+# —— 适配 6：整合包目录自动识别 + --dvd 语言匹配 ——
+BUNDLE_DATA_HPP_OLD = """std::string abbreviated_path_string(const std::filesystem::path& path);
+
+}  // namespace dusk::data
+"""
+BUNDLE_DATA_HPP_NEW = """std::string abbreviated_path_string(const std::filesystem::path& path);
+
+// 汉化版：整合包（ISO + texture_replacements/GZ2）目录自动识别
+std::filesystem::path find_bundle_root();
+std::filesystem::path find_bundle_disc_image(const std::filesystem::path& bundle);
+std::filesystem::path find_bundle_texture_root(const std::filesystem::path& bundle);
+
+}  // namespace dusk::data
+"""
+
+BUNDLE_DATA_CPP_INCLUDES_OLD = "#include <string>\n"
+BUNDLE_DATA_CPP_INCLUDES_NEW = """#include <SDL3/SDL_filesystem.h>
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
+#include <string>
+#include <vector>
+"""
+
+BUNDLE_DATA_CPP_CODE = r"""
+namespace {
+
+bool is_disc_image_path(const std::filesystem::path& path) {
+    std::string ext = path.extension().string();
+    for (char& c : ext) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return ext == ".iso" || ext == ".gcm" || ext == ".ciso" || ext == ".gcz" ||
+           ext == ".nfs" || ext == ".rvz" || ext == ".wbfs" || ext == ".wia" || ext == ".tgc";
+}
+
+}  // namespace
+
+std::filesystem::path find_bundle_disc_image(const std::filesystem::path& bundle) {
+    if (bundle.empty()) {
+        return {};
+    }
+    std::error_code ec;
+    std::filesystem::directory_iterator it{
+        bundle, std::filesystem::directory_options::skip_permission_denied, ec};
+    if (ec) {
+        return {};
+    }
+    std::vector<std::filesystem::path> candidates;
+    for (const auto& entry : it) {
+        std::error_code typeEc;
+        if (!entry.is_regular_file(typeEc) || typeEc) {
+            continue;
+        }
+        if (is_disc_image_path(entry.path())) {
+            candidates.push_back(entry.path());
+        }
+    }
+    if (candidates.empty()) {
+        return {};
+    }
+    std::sort(candidates.begin(), candidates.end());
+    for (const auto& candidate : candidates) {
+        std::string name = candidate.filename().string();
+        for (char& c : name) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        if (name == "game.iso" || name.rfind("game.", 0) == 0) {
+            return candidate;
+        }
+    }
+    return candidates.front();
+}
+
+std::filesystem::path find_bundle_texture_root(const std::filesystem::path& bundle) {
+    if (bundle.empty()) {
+        return {};
+    }
+    std::error_code ec;
+    const auto textures = bundle / "texture_replacements";
+    if (std::filesystem::is_directory(textures, ec)) {
+        return textures;
+    }
+    ec.clear();
+    std::filesystem::directory_iterator it{
+        bundle, std::filesystem::directory_options::skip_permission_denied, ec};
+    if (ec) {
+        return {};
+    }
+    for (const auto& entry : it) {
+        std::error_code typeEc;
+        if (!entry.is_directory(typeEc) || typeEc) {
+            continue;
+        }
+        const auto name = entry.path().filename().string();
+        if (name == "GZ2" || name.rfind("GZ2", 0) == 0) {
+            return bundle;
+        }
+    }
+    return {};
+}
+
+std::filesystem::path find_bundle_root() {
+    std::vector<std::filesystem::path> candidates;
+    const auto add = [&candidates](const std::filesystem::path& path) {
+        if (!path.empty()) {
+            candidates.push_back(path);
+        }
+    };
+    if (const char* bundleEnv = std::getenv("DUSK_BUNDLE_DIR");
+        bundleEnv != nullptr && bundleEnv[0] != '\0')
+    {
+        add(borealis::io::fs_path_from_utf8(bundleEnv));
+    }
+#if defined(__ANDROID__)
+    add(std::filesystem::path("/storage/emulated/0/Dusklight"));
+    add(std::filesystem::path("/storage/emulated/0/Dusklight整合包"));
+    add(std::filesystem::path("/storage/emulated/0/Documents/Dusklight"));
+#else
+    const auto add_near = [&add](const std::filesystem::path& base) {
+        if (base.empty()) {
+            return;
+        }
+        add(base / "Dusklight整合包");
+        add(base / "Dusklight");
+        add(base / "bundle");
+    };
+    if (const char* basePath = SDL_GetBasePath(); basePath != nullptr) {
+        const auto base = borealis::io::fs_path_from_utf8(basePath);
+        add_near(base);
+        if (base.has_parent_path()) {
+            add_near(base.parent_path());
+        }
+    }
+    if (const char* appImage = std::getenv("APPIMAGE");
+        appImage != nullptr && appImage[0] != '\0')
+    {
+        add_near(borealis::io::fs_path_from_utf8(appImage).parent_path());
+    }
+#endif
+    for (const auto& candidate : candidates) {
+        std::error_code ec;
+        if (!std::filesystem::is_directory(candidate, ec)) {
+            continue;
+        }
+        if (!find_bundle_disc_image(candidate).empty() ||
+            !find_bundle_texture_root(candidate).empty())
+        {
+            return candidate;
+        }
+    }
+    return {};
+}
+
+}  // namespace dusk::data
+"""
+
+BUNDLE_MAIN_HELPER = """static void select_disc_language_if_needed(const dusk::iso::DiscInfo& discInfo) {
+    const auto languages = dusk::language::available_languages(discInfo);
+    if (languages.empty()) {
+        return;
+    }
+    auto& language = dusk::getSettings().game.language;
+    const auto current = language.getValue();
+    if (std::ranges::find(languages, current) == languages.end()) {
+        language.setValue(languages.front());
+        DuskLog.info("Disc language fallback: {} -> {}", static_cast<int>(current),
+            static_cast<int>(languages.front()));
+    }
+}
+
+"""
+
+BUNDLE_MAIN_BLOCK = """
+    // 汉化版：整合包目录自动识别（Windows / Linux / Android 通用）
+    if (const auto bundleRoot = dusk::data::find_bundle_root(); !bundleRoot.empty()) {
+        DuskLog.info("Found Dusklight bundle directory: {}",
+            borealis::io::fs_path_to_string(bundleRoot));
+        const auto bundleDisc = dusk::data::find_bundle_disc_image(bundleRoot);
+        if (!bundleDisc.empty()) {
+            const std::string savedDisc = dusk::getSettings().backend.isoPath.getValue();
+            std::error_code savedEc;
+            const bool savedUsable = !savedDisc.empty() &&
+                std::filesystem::exists(borealis::io::fs_path_from_utf8(savedDisc), savedEc);
+            if (!savedUsable) {
+                const auto bundleDiscString = borealis::io::fs_path_to_string(bundleDisc);
+                dusk::getSettings().backend.isoPath.setValue(bundleDiscString);
+                dusk::getSettings().backend.isoVerification.setValue(
+                    dusk::DiscVerificationState::Unknown);
+                dusk::iso::DiscInfo bundleInfo{};
+                if (dusk::iso::inspect(bundleDiscString.c_str(), bundleInfo) ==
+                    dusk::iso::ValidationError::Success)
+                {
+                    select_disc_language_if_needed(bundleInfo);
+                }
+                dusk::config::save();
+                DuskLog.info("Bundle: automatically using disc image {}", bundleDiscString);
+            }
+        }
+    }
+"""
+
+BUNDLE_TEX_ROOT_OLD = """    const auto root = ConfigPath / "texture_replacements";
+    s_directoryGroup = aurora::texture::load_replacement_directory(
+        root, {.priority = kUserTextureReplacementPriority});
+"""
+BUNDLE_TEX_ROOT_NEW = """    auto root = ConfigPath / "texture_replacements";
+    if (const auto bundleRoot = find_bundle_root(); !bundleRoot.empty()) {
+        const auto bundleTextures = find_bundle_texture_root(bundleRoot);
+        if (!bundleTextures.empty()) {
+            root = bundleTextures;
+            DuskLog.info("使用整合包纹理目录：{}", borealis::io::fs_path_to_string(root));
+        }
+    }
+    s_directoryGroup = aurora::texture::load_replacement_directory(
+        root, {.priority = kUserTextureReplacementPriority});
+"""
+
+BUNDLE_DVD_OLD = """                dusk::getSettings().backend.isoPath.setValue(dvdLocation);
+                dusk::getSettings().backend.isoVerification.setValue(
+                    dusk::DiscVerificationState::Unknown);
+                dusk::config::save();
+"""
+BUNDLE_DVD_NEW = """                dusk::getSettings().backend.isoPath.setValue(dvdLocation);
+                dusk::getSettings().backend.isoVerification.setValue(
+                    dusk::DiscVerificationState::Unknown);
+                select_disc_language_if_needed(discInfo);
+                dusk::config::save();
+"""
+
+
+def patch_bundle_auto_detect() -> None:
+    data_hpp = ROOT / "src" / "dusk" / "data.hpp"
+    data_cpp = ROOT / "src" / "dusk" / "data.cpp"
+    tex_cpp = ROOT / "src" / "dusk" / "texture_replacements.cpp"
+    main_cpp = ROOT / "src" / "m_Do" / "m_Do_main.cpp"
+    if not all(p.exists() for p in (data_hpp, data_cpp, tex_cpp, main_cpp)):
+        print("[skip] 整合包自动识别：源码文件不完整")
+        return
+    hpp = data_hpp.read_text(encoding="utf-8")
+    if "find_bundle_root" in hpp:
+        print("[ok] 整合包目录自动识别适配已存在")
+        return
+    if BUNDLE_DATA_HPP_OLD not in hpp:
+        print("[warn] data.hpp 锚点缺失，跳过整合包适配")
+        return
+    data_hpp.write_text(hpp.replace(BUNDLE_DATA_HPP_OLD, BUNDLE_DATA_HPP_NEW, 1), encoding="utf-8", newline="\n")
+
+    d = data_cpp.read_text(encoding="utf-8")
+    if BUNDLE_DATA_CPP_INCLUDES_OLD not in d or d.count("}  // namespace dusk::data\n") != 1:
+        print("[warn] data.cpp 锚点缺失，跳过整合包适配")
+        return
+    d = d.replace(BUNDLE_DATA_CPP_INCLUDES_OLD, BUNDLE_DATA_CPP_INCLUDES_NEW, 1)
+    d = d.replace("}  // namespace dusk::data\n", BUNDLE_DATA_CPP_CODE, 1)
+    data_cpp.write_text(d, encoding="utf-8", newline="\n")
+
+    tx = tex_cpp.read_text(encoding="utf-8")
+    tx = tx.replace('#include "dusk/logging.h"\n', '#include "dusk/data.hpp"\n#include "dusk/logging.h"\n', 1)
+    tx = tx.replace("#include <aurora/texture.hpp>\n", "#include <aurora/texture.hpp>\n#include <borealis/io.hpp>\n", 1)
+    if BUNDLE_TEX_ROOT_OLD in tx:
+        tx = tx.replace(BUNDLE_TEX_ROOT_OLD, BUNDLE_TEX_ROOT_NEW, 1)
+    tex_cpp.write_text(tx, encoding="utf-8", newline="\n")
+
+    m = main_cpp.read_text(encoding="utf-8")
+    m = m.replace('#include "dusk/data.hpp"\n', '#include "dusk/data.hpp"\n#include "dusk/language.hpp"\n', 1)
+    m = m.replace('#include <filesystem>\n', '#include <algorithm>\n#include <filesystem>\n', 1)
+    entry = "// =========================================================================\n// PC ENTRY POINT\n// =========================================================================\n"
+    m = m.replace(entry, entry + BUNDLE_MAIN_HELPER, 1)
+    load = '    dusk::config::load_from_user_preferences();\n    ApplyCVarOverrides(parsed_arg_options["cvar"]);\n'
+    m = m.replace(load, load + BUNDLE_MAIN_BLOCK, 1)
+    if BUNDLE_DVD_OLD in m:
+        m = m.replace(BUNDLE_DVD_OLD, BUNDLE_DVD_NEW, 1)
+    main_cpp.write_text(m, encoding="utf-8", newline="\n")
+    print("[patched] 整合包目录自动识别（data.* / texture_replacements.cpp / m_Do_main.cpp）")
+
+
 def main() -> None:
     print("应用汉化版适配补丁：", ROOT)
     patch_app_info()
@@ -433,6 +726,7 @@ def main() -> None:
     patch_window_rcss()
     patch_input_touch_scroll()
     patch_ui_font()
+    patch_bundle_auto_detect()
 
 
 if __name__ == "__main__":
