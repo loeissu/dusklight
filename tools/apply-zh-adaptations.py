@@ -928,7 +928,99 @@ def patch_bundle_auto_detect() -> None:
     print("[patched] 整合包目录自动识别（data.* / texture_replacements.cpp / m_Do_main.cpp）")
 
 
-# —— 适配 7：Android 11+ 首次启动引导“所有文件访问权限”，授权返回后重建 Activity 让原生重新扫描 ——
+# —— 适配 7：Android 11+ 独立权限引导 Activity（授权后再启动 DuskActivity，避免 recreate 杀死 SDL 原生进程）——
+ANDROID_PERMISSION_ACTIVITY_JAVA = """package dev.twilitrealm.dusk;
+
+import android.app.Activity;
+import android.content.Intent;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Environment;
+import android.provider.Settings;
+
+public class DuskPermissionActivity extends Activity {
+    private static final int REQUEST_ALL_FILES = 4453;
+    private boolean waiting = false;
+    private boolean pausedForSettings = false;
+    private boolean launched = false;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager()) {
+            launchMain();
+            return;
+        }
+        waiting = true;
+        try {
+            Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    Uri.parse("package:" + getPackageName()));
+            startActivityForResult(intent, REQUEST_ALL_FILES);
+        } catch (Exception e) {
+            try {
+                startActivityForResult(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION),
+                        REQUEST_ALL_FILES);
+            } catch (Exception ignored) {
+                waiting = false;
+                launchMain();
+            }
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        if (waiting && !launched) {
+            pausedForSettings = true;
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (pausedForSettings && !launched) {
+            pausedForSettings = false;
+            waiting = false;
+            launchMain();
+        } else if (waiting && !launched && Environment.isExternalStorageManager()) {
+            waiting = false;
+            launchMain();
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQUEST_ALL_FILES) {
+            waiting = false;
+            launchMain();
+        }
+    }
+
+    private void launchMain() {
+        if (launched) {
+            return;
+        }
+        launched = true;
+        Intent intent = new Intent(this, DuskActivity.class);
+        Intent source = getIntent();
+        if (source != null) {
+            Bundle extras = source.getExtras();
+            if (extras != null) {
+                intent.putExtras(extras);
+            }
+            if (source.getData() != null) {
+                intent.setData(source.getData());
+            }
+        }
+        intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        startActivity(intent);
+        finish();
+    }
+}
+"""
+
 ANDROID_PERM_IMPORTS_OLD = """import android.content.Intent;
 import android.os.Bundle;
 import android.util.Log;
@@ -949,7 +1041,7 @@ ANDROID_PERM_CLASS_OLD = """public class DuskActivity extends BorealisActivity {
         super.onCreate(savedInstanceState);
     }
 """
-ANDROID_PERM_CLASS_NEW = """public class DuskActivity extends BorealisActivity {
+ANDROID_PERM_CLASS_OLD_WITH_PROMPT = """public class DuskActivity extends BorealisActivity {
     private static final String TAG = "DuskActivity";
     private boolean askedAllFilesPermission = false;
     private boolean waitingForAllFilesPermission = false;
@@ -995,24 +1087,64 @@ ANDROID_PERM_CLASS_NEW = """public class DuskActivity extends BorealisActivity {
     }
 """
 
+ANDROID_MANIFEST_OLD = """            android:launchMode="singleInstance"
+            android:preferMinimalPostProcessing="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
+            </intent-filter>
+        </activity>
+"""
+ANDROID_MANIFEST_NEW = """            android:launchMode="singleInstance"
+            android:preferMinimalPostProcessing="true">
+            <intent-filter>
+                <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name="dev.twilitrealm.dusk.DuskPermissionActivity"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:launchMode="singleTask">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+"""
+
 
 def patch_android_all_files_permission() -> None:
     activity = ROOT / "platforms" / "android" / "app" / "src" / "main" / "java" / "com" / "twilitrealm" / "dusk" / "DuskActivity.java"
+    perm_activity = activity.with_name("DuskPermissionActivity.java")
+    manifest = ROOT / "platforms" / "android" / "app" / "src" / "main" / "AndroidManifest.xml"
     if not activity.exists():
         print("[skip] Android 权限引导：DuskActivity.java 不存在")
         return
     text = activity.read_text(encoding="utf-8")
-    if "ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION" in text:
-        print("[ok] Android 所有文件权限引导已存在")
-        return
-    if ANDROID_PERM_IMPORTS_OLD not in text or ANDROID_PERM_CLASS_OLD not in text:
-        print("[warn] DuskActivity.java 锚点缺失，跳过权限引导适配")
-        return
-    text = text.replace(ANDROID_PERM_IMPORTS_OLD, ANDROID_PERM_IMPORTS_NEW, 1)
-    text = text.replace(ANDROID_PERM_CLASS_OLD, ANDROID_PERM_CLASS_NEW, 1)
-    activity.write_text(text, encoding="utf-8", newline="\n")
-    print("[patched] Android 11+ 所有文件访问权限引导")
-
+    if ANDROID_PERM_CLASS_OLD_WITH_PROMPT in text:
+        # 回退上一版在 DuskActivity.onCreate/onResume 里做 recreate 的方案（recreate 会结束 SDL 原生进程）
+        text = text.replace(ANDROID_PERM_IMPORTS_NEW, ANDROID_PERM_IMPORTS_OLD, 1)
+        text = text.replace(ANDROID_PERM_CLASS_OLD_WITH_PROMPT, ANDROID_PERM_CLASS_OLD, 1)
+        activity.write_text(text, encoding="utf-8", newline="\n")
+    perm_activity.write_text(ANDROID_PERMISSION_ACTIVITY_JAVA, encoding="utf-8", newline="\n")
+    if manifest.exists():
+        m = manifest.read_text(encoding="utf-8")
+        if ANDROID_MANIFEST_OLD in m:
+            m = m.replace(ANDROID_MANIFEST_OLD, ANDROID_MANIFEST_NEW, 1)
+            manifest.write_text(m, encoding="utf-8", newline="\n")
+            print("[patched] Android 11+ 独立权限引导 Activity（DuskPermissionActivity）")
+        elif "DuskPermissionActivity" in m:
+            print("[ok] Android 独立权限引导已存在")
+        else:
+            print("[warn] AndroidManifest.xml 锚点缺失，跳过权限引导")
+    else:
+        print("[warn] AndroidManifest.xml 不存在，跳过权限引导")
 
 def main() -> None:
     print("应用汉化版适配补丁：", ROOT)
