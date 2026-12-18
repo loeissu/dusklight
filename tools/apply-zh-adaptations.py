@@ -583,9 +583,14 @@ std::filesystem::path find_bundle_root() {
         add(base / "bundle");
     };
     if (const char* basePath = SDL_GetBasePath(); basePath != nullptr) {
-        const auto base = borealis::io::fs_path_from_utf8(basePath);
+        auto base = borealis::io::fs_path_from_utf8(basePath);
+        // SDL_GetBasePath() 可能带结尾分隔符（如 D:\Dusklight\app\）：先去掉空文件名，
+        // 否则 base.parent_path() 仍是 app 目录本身，扫描不到上一级目录里的游戏文件。
+        while (!base.has_filename() && base.has_parent_path() && base != base.root_path()) {
+            base = base.parent_path();
+        }
         add_near(base);
-        if (base.has_parent_path()) {
+        if (base.has_parent_path() && base.parent_path() != base) {
             add_near(base.parent_path());
         }
     }
