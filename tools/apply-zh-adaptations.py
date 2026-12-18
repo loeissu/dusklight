@@ -650,8 +650,8 @@ BUNDLE_TEX_ROOT_OLD = """    const auto root = ConfigPath / "texture_replacement
         root, {.priority = kUserTextureReplacementPriority});
 """
 BUNDLE_TEX_ROOT_NEW = """    auto root = ConfigPath / "texture_replacements";
-    if (const auto bundleRoot = find_bundle_root(); !bundleRoot.empty()) {
-        const auto bundleTextures = find_bundle_texture_root(bundleRoot);
+    if (const auto bundleRoot = dusk::data::find_bundle_root(); !bundleRoot.empty()) {
+        const auto bundleTextures = dusk::data::find_bundle_texture_root(bundleRoot);
         if (!bundleTextures.empty()) {
             root = bundleTextures;
             DuskLog.info("使用整合包纹理目录：{}", borealis::io::fs_path_to_string(root));
