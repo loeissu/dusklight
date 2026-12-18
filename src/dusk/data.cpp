@@ -298,7 +298,7 @@ std::filesystem::path find_bundle_root() {
 #if defined(__ANDROID__)
     // 优先命名目录；也支持直接放在内部存储根目录 / Download 或应用数据目录
     add(std::filesystem::path("/storage/emulated/0/Dusklight"));
-    add(std::filesystem::path("/storage/emulated/0/Dusklight整合包"));
+    add(borealis::io::fs_path_from_utf8("/storage/emulated/0/Dusklight整合包"));
     add(std::filesystem::path("/storage/emulated/0/Download/Dusklight"));
     add(std::filesystem::path("/storage/emulated/0/Documents/Dusklight"));
     add(std::filesystem::path("/storage/emulated/0/Android/data/dev.twilitrealm.dusk/files"));
@@ -311,7 +311,7 @@ std::filesystem::path find_bundle_root() {
         }
         // ISO 与 texture_replacements 直接放在同一目录（程序目录/上一级/AppImage 所在目录）时直接识别
         add(base);
-        add(base / "Dusklight整合包");
+        add(base / borealis::io::fs_path_from_utf8("Dusklight整合包"));
         add(base / "Dusklight");
         add(base / "bundle");
     };
