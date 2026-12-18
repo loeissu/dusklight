@@ -1,7 +1,11 @@
 package dev.twilitrealm.dusk;
 
 import android.content.Intent;
+import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
+import android.provider.Settings;
 import android.util.Log;
 
 import dev.encounter.borealis.BorealisActivity;
@@ -14,10 +18,47 @@ import java.io.OutputStream;
 
 public class DuskActivity extends BorealisActivity {
     private static final String TAG = "DuskActivity";
+    private boolean askedAllFilesPermission = false;
+    private boolean waitingForAllFilesPermission = false;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         extractBundledMods();
         super.onCreate(savedInstanceState);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return;
+        }
+        if (Environment.isExternalStorageManager()) {
+            if (waitingForAllFilesPermission) {
+                waitingForAllFilesPermission = false;
+                // 授权在原生启动扫描之后才拿到：重建 Activity 让 native 重新扫描同目录文件
+                recreate();
+            }
+            return;
+        }
+        if (!askedAllFilesPermission) {
+            askedAllFilesPermission = true;
+            waitingForAllFilesPermission = true;
+            try {
+                Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                        Uri.parse("package:" + getPackageName()));
+                startActivity(intent);
+            } catch (Exception e) {
+                try {
+                    startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                } catch (Exception ignored) {
+                    waitingForAllFilesPermission = false;
+                }
+            }
+        } else if (waitingForAllFilesPermission) {
+            // 用户返回但未授权：不循环弹窗，保留预启动界面手动选盘兜底
+            waitingForAllFilesPermission = false;
+        }
     }
 
     // Bundled mod packages ship as APK assets, which the native loader cannot read directly;

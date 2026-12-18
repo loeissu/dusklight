@@ -450,10 +450,11 @@ BUNDLE_DATA_HPP_OLD = """std::string abbreviated_path_string(const std::filesyst
 """
 BUNDLE_DATA_HPP_NEW = """std::string abbreviated_path_string(const std::filesystem::path& path);
 
-// 汉化版：整合包（ISO + texture_replacements/GZ2）目录自动识别
+// 汉化版：ISO 与纹理同目录自动识别（校验有效光盘 + 匹配光盘 ID 的纹理）
 std::filesystem::path find_bundle_root();
 std::filesystem::path find_bundle_disc_image(const std::filesystem::path& bundle);
-std::filesystem::path find_bundle_texture_root(const std::filesystem::path& bundle);
+std::filesystem::path find_bundle_texture_root(const std::filesystem::path& bundle,
+    std::string_view gameId = {});
 
 }  // namespace dusk::data
 """
@@ -464,6 +465,7 @@ BUNDLE_DATA_CPP_INCLUDES_NEW = """#include <SDL3/SDL_filesystem.h>
 #include <cctype>
 #include <cstdlib>
 #include <string>
+#include <string_view>
 #include <vector>
 """
 
@@ -483,9 +485,118 @@ bool is_disc_image_path(const std::filesystem::path& path) {
            ext == u8".tgc";
 }
 
-}  // namespace
+bool is_replacement_file_path(const std::filesystem::path& path) {
+    std::u8string ext = path.extension().u8string();
+    for (char8_t& c : ext) {
+        if (c >= u8'A' && c <= u8'Z') {
+            c = static_cast<char8_t>(c - u8'A' + u8'a');
+        }
+    }
+    return ext == u8".dds" || ext == u8".png";
+}
 
-std::filesystem::path find_bundle_disc_image(const std::filesystem::path& bundle) {
+bool has_replacement_files(const std::filesystem::path& dir, int depth) {
+    std::error_code ec;
+    std::filesystem::directory_iterator it{
+        dir, std::filesystem::directory_options::skip_permission_denied, ec};
+    if (ec) {
+        return false;
+    }
+    for (const auto& entry : it) {
+        std::error_code typeEc;
+        if (entry.is_regular_file(typeEc) && !typeEc) {
+            if (is_replacement_file_path(entry.path())) {
+                return true;
+            }
+        } else if (depth > 0 && entry.is_directory(typeEc) && !typeEc) {
+            if (has_replacement_files(entry.path(), depth - 1)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool has_direct_replacement_files(const std::filesystem::path& dir) {
+    std::error_code ec;
+    std::filesystem::directory_iterator it{
+        dir, std::filesystem::directory_options::skip_permission_denied, ec};
+    if (ec) {
+        return false;
+    }
+    for (const auto& entry : it) {
+        std::error_code typeEc;
+        if (entry.is_regular_file(typeEc) && !typeEc &&
+            is_replacement_file_path(entry.path()))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool iequals_ascii(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        const auto lhs = static_cast<unsigned char>(a[i]);
+        const auto rhs = static_cast<unsigned char>(b[i]);
+        if (std::tolower(lhs) != std::tolower(rhs)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string_view game_id_prefix(std::string_view gameId) {
+    return gameId.size() >= 3 ? gameId.substr(0, 3) : gameId;
+}
+
+// 校验纹理目录确实含有替换文件，且子目录名匹配当前光盘 ID（前 3 位或完整 ID，如 GZ2 / GZ2J01）。
+// 防止空的 texture_replacements（程序自动创建）或错配纹理包被当成有效同目录文件。
+bool texture_root_matches_game(const std::filesystem::path& root, std::string_view gameId) {
+    if (root.empty() || !std::filesystem::is_directory(root)) {
+        return false;
+    }
+    if (has_direct_replacement_files(root)) {
+        return true;
+    }
+    const auto prefix = game_id_prefix(gameId);
+    std::error_code ec;
+    std::filesystem::directory_iterator it{
+        root, std::filesystem::directory_options::skip_permission_denied, ec};
+    if (ec) {
+        return false;
+    }
+    for (const auto& entry : it) {
+        std::error_code typeEc;
+        if (!entry.is_directory(typeEc) || typeEc) {
+            continue;
+        }
+        if (!gameId.empty()) {
+            const std::string name = borealis::io::fs_path_to_string(entry.path().filename());
+            const bool matches = iequals_ascii(name, gameId) ||
+                (!prefix.empty() && iequals_ascii(name, prefix));
+            if (!matches) {
+                continue;
+            }
+        }
+        if (has_replacement_files(entry.path(), 2)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct DiscCandidate {
+    std::filesystem::path path;
+    iso::DiscInfo info;
+};
+
+std::filesystem::path find_bundle_disc_image_impl(
+    const std::filesystem::path& bundle, iso::DiscInfo* outInfo)
+{
     if (bundle.empty()) {
         return {};
     }
@@ -495,20 +606,28 @@ std::filesystem::path find_bundle_disc_image(const std::filesystem::path& bundle
     if (ec) {
         return {};
     }
-    std::vector<std::filesystem::path> candidates;
+    std::vector<DiscCandidate> candidates;
     for (const auto& entry : it) {
         std::error_code typeEc;
         if (!entry.is_regular_file(typeEc) || typeEc) {
             continue;
         }
-        if (is_disc_image_path(entry.path())) {
-            candidates.push_back(entry.path());
+        if (!is_disc_image_path(entry.path())) {
+            continue;
         }
+        const std::string pathString = borealis::io::fs_path_to_string(entry.path());
+        iso::DiscInfo info{};
+        if (iso::inspect(pathString.c_str(), info) != iso::ValidationError::Success) {
+            Log.warn("Skipping invalid or unrecognized disc image: {}", pathString);
+            continue;
+        }
+        candidates.push_back({entry.path(), std::move(info)});
     }
     if (candidates.empty()) {
         return {};
     }
-    std::sort(candidates.begin(), candidates.end());
+    std::sort(candidates.begin(), candidates.end(),
+        [](const DiscCandidate& lhs, const DiscCandidate& rhs) { return lhs.path < rhs.path; });
     const auto lower_name = [](const std::filesystem::path& path) {
         std::u8string name = path.filename().u8string();
         for (char8_t& c : name) {
@@ -518,23 +637,29 @@ std::filesystem::path find_bundle_disc_image(const std::filesystem::path& bundle
         }
         return name;
     };
-    // 防呆优先级：精确 game.iso > 唯一的 game.* > 唯一镜像；多个无法确定时放弃自动选择，保留手动选择/旧配置。
+    const auto choose = [outInfo](const DiscCandidate& candidate) {
+        if (outInfo != nullptr) {
+            *outInfo = candidate.info;
+        }
+        return candidate.path;
+    };
+    // 防呆优先级：精确 game.iso > 唯一的 game.* > 唯一有效镜像；多个无法确定时不猜，保留手动选择/旧配置。
     for (const auto& candidate : candidates) {
-        if (lower_name(candidate) == u8"game.iso") {
-            return candidate;
+        if (lower_name(candidate.path) == u8"game.iso") {
+            return choose(candidate);
         }
     }
-    std::vector<std::filesystem::path> gameNamed;
+    std::vector<const DiscCandidate*> gameNamed;
     for (const auto& candidate : candidates) {
-        if (lower_name(candidate).rfind(u8"game.", 0) == 0) {
-            gameNamed.push_back(candidate);
+        if (lower_name(candidate.path).rfind(u8"game.", 0) == 0) {
+            gameNamed.push_back(&candidate);
         }
     }
     if (gameNamed.size() == 1) {
-        return gameNamed.front();
+        return choose(*gameNamed.front());
     }
     if (candidates.size() == 1) {
-        return candidates.front();
+        return choose(candidates.front());
     }
     Log.warn("Dusklight bundle '{}' contains multiple disc images; skipping ambiguous auto-selection "
              "(rename the desired one to game.iso or choose it manually)",
@@ -542,29 +667,53 @@ std::filesystem::path find_bundle_disc_image(const std::filesystem::path& bundle
     return {};
 }
 
-std::filesystem::path find_bundle_texture_root(const std::filesystem::path& bundle) {
+}  // namespace
+
+std::filesystem::path find_bundle_disc_image(const std::filesystem::path& bundle) {
+    return find_bundle_disc_image_impl(bundle, nullptr);
+}
+
+std::filesystem::path find_bundle_texture_root(
+    const std::filesystem::path& bundle, std::string_view gameId)
+{
     if (bundle.empty()) {
         return {};
     }
     std::error_code ec;
     const auto textures = bundle / "texture_replacements";
     if (std::filesystem::is_directory(textures, ec)) {
-        return textures;
-    }
-    ec.clear();
-    std::filesystem::directory_iterator it{
-        bundle, std::filesystem::directory_options::skip_permission_denied, ec};
-    if (ec) {
+        if (texture_root_matches_game(textures, gameId)) {
+            return textures;
+        }
+        Log.warn("Bundle texture directory '{}' has no replacement files matching disc id '{}'",
+            borealis::io::fs_path_to_string(textures), std::string(gameId));
         return {};
     }
-    for (const auto& entry : it) {
-        std::error_code typeEc;
-        if (!entry.is_directory(typeEc) || typeEc) {
-            continue;
+    std::error_code iterateEc;
+    std::filesystem::directory_iterator it{
+        bundle, std::filesystem::directory_options::skip_permission_denied, iterateEc};
+    if (!iterateEc) {
+        const auto prefix = game_id_prefix(gameId);
+        for (const auto& entry : it) {
+            std::error_code typeEc;
+            if (!entry.is_directory(typeEc) || typeEc) {
+                continue;
+            }
+            if (!gameId.empty()) {
+                const std::string name = borealis::io::fs_path_to_string(entry.path().filename());
+                const bool matches = iequals_ascii(name, gameId) ||
+                    (!prefix.empty() && iequals_ascii(name, prefix));
+                if (!matches) {
+                    continue;
+                }
+            }
+            if (has_replacement_files(entry.path(), 2)) {
+                return entry.path();
+            }
         }
-        if (entry.path().filename() == std::filesystem::path("GZ2")) {
-            return bundle;
-        }
+    }
+    if (has_direct_replacement_files(bundle)) {
+        return bundle;
     }
     return {};
 }
@@ -625,21 +774,27 @@ std::filesystem::path find_bundle_root() {
         if (!std::filesystem::is_directory(candidate, ec)) {
             continue;
         }
-        const bool hasDisc = !find_bundle_disc_image(candidate).empty();
-        const bool hasTexture = !find_bundle_texture_root(candidate).empty();
-        if (hasDisc && hasTexture) {
-            // 优先返回同时含有镜像和纹理的完整同放目录，防止靠前的“只有半套文件”的目录抢先命中
-            return candidate;
+        iso::DiscInfo discInfo{};
+        const auto disc = find_bundle_disc_image_impl(candidate, &discInfo);
+        if (!disc.empty()) {
+            const auto texture = find_bundle_texture_root(candidate, discInfo.gameId);
+            if (!texture.empty()) {
+                // 优先返回：有效光盘镜像 + 匹配该光盘 ID 的纹理，成对完整才算首选
+                return candidate;
+            }
         }
-        if (partialCandidate.empty() && (hasDisc || hasTexture)) {
-            // 只有单项时先记录，继续找完整目录；找不到完整目录再用它做局部兜底
-            partialCandidate = candidate;
+        if (partialCandidate.empty()) {
+            if (!disc.empty() || !find_bundle_texture_root(candidate, {}).empty()) {
+                // 只有单项时先记录，继续找完整目录；找不到完整目录再用它做局部兜底
+                partialCandidate = candidate;
+            }
         }
     }
     return partialCandidate;
 }
 
 }  // namespace dusk::data
+
 """
 
 BUNDLE_MAIN_HELPER = """static void select_disc_language_if_needed(const dusk::iso::DiscInfo& discInfo) {
@@ -693,10 +848,18 @@ BUNDLE_TEX_ROOT_OLD = """    const auto root = ConfigPath / "texture_replacement
 """
 BUNDLE_TEX_ROOT_NEW = """    auto root = ConfigPath / "texture_replacements";
     if (const auto bundleRoot = dusk::data::find_bundle_root(); !bundleRoot.empty()) {
-        const auto bundleTextures = dusk::data::find_bundle_texture_root(bundleRoot);
+        std::string gameId;
+        const std::string configuredDisc = getSettings().backend.isoPath.getValue();
+        if (!configuredDisc.empty()) {
+            dusk::iso::DiscInfo info{};
+            if (dusk::iso::inspect(configuredDisc.c_str(), info) == dusk::iso::ValidationError::Success) {
+                gameId = info.gameId;
+            }
+        }
+        const auto bundleTextures = dusk::data::find_bundle_texture_root(bundleRoot, gameId);
         if (!bundleTextures.empty()) {
             root = bundleTextures;
-            DuskLog.info("使用整合包纹理目录：{}", borealis::io::fs_path_to_string(root));
+            DuskLog.info("使用同目录纹理文件夹：{}", borealis::io::fs_path_to_string(root));
         }
     }
     s_directoryGroup = aurora::texture::load_replacement_directory(
@@ -731,18 +894,22 @@ def patch_bundle_auto_detect() -> None:
     if BUNDLE_DATA_HPP_OLD not in hpp:
         print("[warn] data.hpp 锚点缺失，跳过整合包适配")
         return
+    if "#include <string_view>" not in hpp:
+        hpp = hpp.replace("#include <string>\n", "#include <string>\n#include <string_view>\n", 1)
     data_hpp.write_text(hpp.replace(BUNDLE_DATA_HPP_OLD, BUNDLE_DATA_HPP_NEW, 1), encoding="utf-8", newline="\n")
 
     d = data_cpp.read_text(encoding="utf-8")
     if BUNDLE_DATA_CPP_INCLUDES_OLD not in d or d.count("}  // namespace dusk::data\n") != 1:
         print("[warn] data.cpp 锚点缺失，跳过整合包适配")
         return
+    if '#include "dusk/iso_validate.hpp"' not in d:
+        d = d.replace('#include "dusk/app_info.hpp"\n', '#include "dusk/app_info.hpp"\n#include "dusk/iso_validate.hpp"\n', 1)
     d = d.replace(BUNDLE_DATA_CPP_INCLUDES_OLD, BUNDLE_DATA_CPP_INCLUDES_NEW, 1)
     d = d.replace("}  // namespace dusk::data\n", BUNDLE_DATA_CPP_CODE, 1)
     data_cpp.write_text(d, encoding="utf-8", newline="\n")
 
     tx = tex_cpp.read_text(encoding="utf-8")
-    tx = tx.replace('#include "dusk/logging.h"\n', '#include "dusk/data.hpp"\n#include "dusk/logging.h"\n', 1)
+    tx = tx.replace('#include "dusk/logging.h"\n', '#include "dusk/data.hpp"\n#include "dusk/iso_validate.hpp"\n#include "dusk/logging.h"\n', 1)
     tx = tx.replace("#include <aurora/texture.hpp>\n", "#include <aurora/texture.hpp>\n#include <borealis/io.hpp>\n", 1)
     if BUNDLE_TEX_ROOT_OLD in tx:
         tx = tx.replace(BUNDLE_TEX_ROOT_OLD, BUNDLE_TEX_ROOT_NEW, 1)
@@ -761,6 +928,92 @@ def patch_bundle_auto_detect() -> None:
     print("[patched] 整合包目录自动识别（data.* / texture_replacements.cpp / m_Do_main.cpp）")
 
 
+# —— 适配 7：Android 11+ 首次启动引导“所有文件访问权限”，授权返回后重建 Activity 让原生重新扫描 ——
+ANDROID_PERM_IMPORTS_OLD = """import android.content.Intent;
+import android.os.Bundle;
+import android.util.Log;
+"""
+ANDROID_PERM_IMPORTS_NEW = """import android.content.Intent;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Environment;
+import android.provider.Settings;
+import android.util.Log;
+"""
+ANDROID_PERM_CLASS_OLD = """public class DuskActivity extends BorealisActivity {
+    private static final String TAG = "DuskActivity";
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        extractBundledMods();
+        super.onCreate(savedInstanceState);
+    }
+"""
+ANDROID_PERM_CLASS_NEW = """public class DuskActivity extends BorealisActivity {
+    private static final String TAG = "DuskActivity";
+    private boolean askedAllFilesPermission = false;
+    private boolean waitingForAllFilesPermission = false;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        extractBundledMods();
+        super.onCreate(savedInstanceState);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return;
+        }
+        if (Environment.isExternalStorageManager()) {
+            if (waitingForAllFilesPermission) {
+                waitingForAllFilesPermission = false;
+                // 授权在原生启动扫描之后才拿到：重建 Activity 让 native 重新扫描同目录文件
+                recreate();
+            }
+            return;
+        }
+        if (!askedAllFilesPermission) {
+            askedAllFilesPermission = true;
+            waitingForAllFilesPermission = true;
+            try {
+                Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                        Uri.parse("package:" + getPackageName()));
+                startActivity(intent);
+            } catch (Exception e) {
+                try {
+                    startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                } catch (Exception ignored) {
+                    waitingForAllFilesPermission = false;
+                }
+            }
+        } else if (waitingForAllFilesPermission) {
+            // 用户返回但未授权：不循环弹窗，保留预启动界面手动选盘兜底
+            waitingForAllFilesPermission = false;
+        }
+    }
+"""
+
+
+def patch_android_all_files_permission() -> None:
+    activity = ROOT / "platforms" / "android" / "app" / "src" / "main" / "java" / "com" / "twilitrealm" / "dusk" / "DuskActivity.java"
+    if not activity.exists():
+        print("[skip] Android 权限引导：DuskActivity.java 不存在")
+        return
+    text = activity.read_text(encoding="utf-8")
+    if "ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION" in text:
+        print("[ok] Android 所有文件权限引导已存在")
+        return
+    if ANDROID_PERM_IMPORTS_OLD not in text or ANDROID_PERM_CLASS_OLD not in text:
+        print("[warn] DuskActivity.java 锚点缺失，跳过权限引导适配")
+        return
+    text = text.replace(ANDROID_PERM_IMPORTS_OLD, ANDROID_PERM_IMPORTS_NEW, 1)
+    text = text.replace(ANDROID_PERM_CLASS_OLD, ANDROID_PERM_CLASS_NEW, 1)
+    activity.write_text(text, encoding="utf-8", newline="\n")
+    print("[patched] Android 11+ 所有文件访问权限引导")
+
+
 def main() -> None:
     print("应用汉化版适配补丁：", ROOT)
     patch_app_info()
@@ -769,6 +1022,7 @@ def main() -> None:
     patch_input_touch_scroll()
     patch_ui_font()
     patch_bundle_auto_detect()
+    patch_android_all_files_permission()
 
 
 if __name__ == "__main__":
