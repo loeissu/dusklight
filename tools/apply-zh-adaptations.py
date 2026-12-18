@@ -471,12 +471,16 @@ BUNDLE_DATA_CPP_CODE = r"""
 namespace {
 
 bool is_disc_image_path(const std::filesystem::path& path) {
-    std::string ext = path.extension().string();
-    for (char& c : ext) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    // 用 u8string() 而不是 string()：Windows 上 string() 走本地代码页，遇到中文文件名会抛异常
+    std::u8string ext = path.extension().u8string();
+    for (char8_t& c : ext) {
+        if (c >= u8'A' && c <= u8'Z') {
+            c = static_cast<char8_t>(c - u8'A' + u8'a');
+        }
     }
-    return ext == ".iso" || ext == ".gcm" || ext == ".ciso" || ext == ".gcz" ||
-           ext == ".nfs" || ext == ".rvz" || ext == ".wbfs" || ext == ".wia" || ext == ".tgc";
+    return ext == u8".iso" || ext == u8".gcm" || ext == u8".ciso" || ext == u8".gcz" ||
+           ext == u8".nfs" || ext == u8".rvz" || ext == u8".wbfs" || ext == u8".wia" ||
+           ext == u8".tgc";
 }
 
 }  // namespace
@@ -506,11 +510,13 @@ std::filesystem::path find_bundle_disc_image(const std::filesystem::path& bundle
     }
     std::sort(candidates.begin(), candidates.end());
     for (const auto& candidate : candidates) {
-        std::string name = candidate.filename().string();
-        for (char& c : name) {
-            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        std::u8string name = candidate.filename().u8string();
+        for (char8_t& c : name) {
+            if (c >= u8'A' && c <= u8'Z') {
+                c = static_cast<char8_t>(c - u8'A' + u8'a');
+            }
         }
-        if (name == "game.iso" || name.rfind("game.", 0) == 0) {
+        if (name == u8"game.iso" || name.rfind(u8"game.", 0) == 0) {
             return candidate;
         }
     }
@@ -537,8 +543,7 @@ std::filesystem::path find_bundle_texture_root(const std::filesystem::path& bund
         if (!entry.is_directory(typeEc) || typeEc) {
             continue;
         }
-        const auto name = entry.path().filename().string();
-        if (name == "GZ2" || name.rfind("GZ2", 0) == 0) {
+        if (entry.path().filename() == std::filesystem::path("GZ2")) {
             return bundle;
         }
     }
