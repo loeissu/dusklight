@@ -242,18 +242,37 @@ std::filesystem::path find_bundle_disc_image(const std::filesystem::path& bundle
         return {};
     }
     std::sort(candidates.begin(), candidates.end());
-    for (const auto& candidate : candidates) {
-        std::u8string name = candidate.filename().u8string();
+    const auto lower_name = [](const std::filesystem::path& path) {
+        std::u8string name = path.filename().u8string();
         for (char8_t& c : name) {
             if (c >= u8'A' && c <= u8'Z') {
                 c = static_cast<char8_t>(c - u8'A' + u8'a');
             }
         }
-        if (name == u8"game.iso" || name.rfind(u8"game.", 0) == 0) {
+        return name;
+    };
+    // 防呆优先级：精确 game.iso > 唯一的 game.* > 唯一镜像；多个无法确定时放弃自动选择，保留手动选择/旧配置。
+    for (const auto& candidate : candidates) {
+        if (lower_name(candidate) == u8"game.iso") {
             return candidate;
         }
     }
-    return candidates.front();
+    std::vector<std::filesystem::path> gameNamed;
+    for (const auto& candidate : candidates) {
+        if (lower_name(candidate).rfind(u8"game.", 0) == 0) {
+            gameNamed.push_back(candidate);
+        }
+    }
+    if (gameNamed.size() == 1) {
+        return gameNamed.front();
+    }
+    if (candidates.size() == 1) {
+        return candidates.front();
+    }
+    Log.warn("Dusklight bundle '{}' contains multiple disc images; skipping ambiguous auto-selection "
+             "(rename the desired one to game.iso or choose it manually)",
+        borealis::io::fs_path_to_string(bundle));
+    return {};
 }
 
 std::filesystem::path find_bundle_texture_root(const std::filesystem::path& bundle) {
@@ -333,18 +352,24 @@ std::filesystem::path find_bundle_root() {
         add_near(borealis::io::fs_path_from_utf8(appImage).parent_path());
     }
 #endif
+    std::filesystem::path partialCandidate;
     for (const auto& candidate : candidates) {
         std::error_code ec;
         if (!std::filesystem::is_directory(candidate, ec)) {
             continue;
         }
-        if (!find_bundle_disc_image(candidate).empty() ||
-            !find_bundle_texture_root(candidate).empty())
-        {
+        const bool hasDisc = !find_bundle_disc_image(candidate).empty();
+        const bool hasTexture = !find_bundle_texture_root(candidate).empty();
+        if (hasDisc && hasTexture) {
+            // 优先返回同时含有镜像和纹理的完整同放目录，防止靠前的“只有半套文件”的目录抢先命中
             return candidate;
         }
+        if (partialCandidate.empty() && (hasDisc || hasTexture)) {
+            // 只有单项时先记录，继续找完整目录；找不到完整目录再用它做局部兜底
+            partialCandidate = candidate;
+        }
     }
-    return {};
+    return partialCandidate;
 }
 
 }  // namespace dusk::data
