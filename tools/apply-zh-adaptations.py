@@ -492,7 +492,17 @@ bool is_replacement_file_path(const std::filesystem::path& path) {
             c = static_cast<char8_t>(c - u8'A' + u8'a');
         }
     }
-    return ext == u8".dds" || ext == u8".png";
+    if (ext != u8".dds" && ext != u8".png") {
+        return false;
+    }
+    // 只认 Aurora 纹理替换命名 tex1_*，避免把程序目录里普通图标 PNG 当成纹理包
+    std::u8string name = path.filename().u8string();
+    for (char8_t& c : name) {
+        if (c >= u8'A' && c <= u8'Z') {
+            c = static_cast<char8_t>(c - u8'A' + u8'a');
+        }
+    }
+    return name.rfind(u8"tex1_", 0) == 0;
 }
 
 bool has_replacement_files(const std::filesystem::path& dir, int depth) {
